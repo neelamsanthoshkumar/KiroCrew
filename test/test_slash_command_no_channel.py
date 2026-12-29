@@ -118,6 +118,63 @@ class TestKasClear:
         assert slot.todo_payload() is None
 
     @pytest.mark.asyncio
+    async def test_clear_drops_a_hidden_job_turn_still_waiting(self, tmp_path, monkeypatch) -> None:
+        """A failed job turn's hidden turn waits, then starts in the fresh conversation.
+
+        The wait is held at ``crew_pause.ensure_loaded`` (the first call is the hidden
+        turn's), so ``/clear`` is typed while it waits, with no sleep to race.
+        """
+        import asyncio
+
+        from kiro_crew import crew_pause
+        from kiro_crew.agent_sdk import background_settle
+        from kiro_crew.dashboard import chat_runner, failed_job_turns, mate_welcome
+
+        state, slot, dispatched = _live(tmp_path, ACP_BACKEND_KAS)
+        turns: list[str] = []
+        entered, release = asyncio.Event(), asyncio.Event()
+        loads = 0
+
+        async def _loaded() -> None:
+            nonlocal loads
+            loads += 1
+            if loads == 1:
+                entered.set()
+                await release.wait()
+
+        monkeypatch.setattr(crew_pause, "ensure_loaded", _loaded)
+        monkeypatch.setattr(background_settle, "FAILED_WAKE_SETTLE_SECS", 0.0)
+        monkeypatch.setattr(chat_runner, "_stop_pressed", lambda _turn: False)
+        monkeypatch.setattr(
+            mate_welcome,
+            "dispatch_hidden_turn",
+            lambda _state, a_slot, _prompt, **_kwargs: turns.append(a_slot.key) or True,
+        )
+        failed = SimpleNamespace(
+            _prompt_depth=0,
+            _agent_started=True,
+            _kas_wake=True,
+            _job_wake=False,
+            _stop_reason="error",
+            _turn_landed=False,
+            died_notice=None,
+            is_slash=False,
+            client=object(),
+        )
+        failed_job_turns.note_turn_end(state, slot, failed)
+        await asyncio.wait_for(entered.wait(), 30)
+
+        await _run_chat(state, slot, "/clear")
+        release.set()
+        while state._background_tasks:
+            await asyncio.wait_for(asyncio.gather(*list(state._background_tasks)), 30)
+            await asyncio.sleep(0)
+
+        dispatched.assert_not_called()
+        assert any("Conversation cleared" in t for t in _texts(slot)), _texts(slot)
+        assert turns == []
+
+    @pytest.mark.asyncio
     async def test_a_busy_session_keeps_the_discard_queued(self, tmp_path) -> None:
         """A discard the session refuses stays armed for the next turn boundary,
         exactly like a ``reset_conversation`` call, and the reply says so."""

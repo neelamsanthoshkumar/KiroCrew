@@ -131,7 +131,7 @@ class Kind:
 
     @property
     def job_wake(self) -> bool:
-        return bool(self.opener.get("_agent_started"))
+        return bool(self.opener.get("_agent_started") or self.opener.get("_job_wake"))
 
 
 #: The composer (``chat_api/chat_send.py``), for the machine's owner.
@@ -146,6 +146,23 @@ _JOB_WAKE = {
     "_turn_actor": AGENT_STARTED_ACTOR,
     "_synthetic_payload": True,
 }
+
+#: Kiro Crew's own hidden turn for a job: after the job's turn failed
+#: (``failed_job_turns``) and after a restart cut its jobs (``interrupted_job_turns``),
+#: both through ``mate_welcome.dispatch_hidden_turn(job_wake=True)``. A retry of one
+#: reopens with ``_job_wake`` too (``chat_turn/queue_drain.py``), so this kind's rows
+#: are the retry's as well.
+_HIDDEN_JOB_WAKE = {
+    "_synthetic_payload": True,
+    "_text_injected": True,
+    "_turn_actor": "gateway",
+    "_mirror_reply_only": False,
+    "_sound_automation": True,
+    "_goal_checkin": False,
+    "_job_wake": True,
+}
+#: Restored, as the restart case is and a failed turn in a restored chat can be.
+HIDDEN_JOB_WAKE = Kind("hidden_job_wake", _HIDDEN_JOB_WAKE, restored=True)
 
 #: The owner's program wakes a Bot in its own chat (``mate_welcome.dispatch_hidden_turn``).
 _PROGRAM_WAKE = {
@@ -196,6 +213,7 @@ KINDS = (
         crewmate_worker=True,
     ),
     Kind("job_wake", _JOB_WAKE, restored=True),
+    HIDDEN_JOB_WAKE,
     Kind("loop_nudge", _LOOP),
     Kind("subagent_completion", {"_turn_actor": "subagent", "_synthetic_payload": True}),
     Kind("cron_delivery", {"_turn_actor": "cron"}),
@@ -1116,6 +1134,52 @@ async def test_a_bots_job_wake_still_asks_nobody_for_a_held_rule(chat_of, mode):
     await chat.turn(shell(1, MKFS))
     assert chat.cards["req-1"]["resolved"] == "rejected"
     assert chat.approved == []
+
+
+# ── A job's hidden turn, and its retry: Normal asks, the modes follow the table ──
+
+#: Its retry, drained from the queue (``chat_turn/queue_drain.py``): the recovery
+#: mark joins ``_job_wake``, and nothing else about who opened it changes.
+HIDDEN_JOB_WAKE_RETRY = Kind(
+    "hidden_job_wake_retry",
+    {**_HIDDEN_JOB_WAKE, "_synthetic_recovery_turn": True},
+    restored=True,
+)
+
+
+@pytest.mark.parametrize(
+    "kind", [HIDDEN_JOB_WAKE, HIDDEN_JOB_WAKE_RETRY], ids=lambda kind: kind.name
+)
+@pytest.mark.parametrize("mode", [NORMAL, "trust", "yolo"])
+@pytest.mark.asyncio
+async def test_a_jobs_hidden_turn_asks_on_normal_and_follows_the_modes(chat_of, kind, mode):
+    """An ordinary call, a denied command and a held rule, in that order.
+
+    On Normal each asks; under Trust only the denied and held calls ask, and the
+    denied yes is the session's; under YOLO only the held call asks. The hidden
+    turn's other rows are the ``hidden_job_wake`` kind in ``KINDS`` above.
+    """
+    chat = chat_of(kind, mode)
+    await chat.turn(
+        _edit(1),
+        shell(2, CHMOD),
+        shell(3, MKFS),
+        answers={
+            "req-1": "approved",
+            "req-2": DENY_OVERRIDE_SESSION,
+            "req-3": DENY_OVERRIDE_SESSION,
+        },
+    )
+    assert (
+        list(chat.cards)
+        == {
+            NORMAL: ["req-1", "req-2", "req-3"],
+            "trust": ["req-2", "req-3"],
+            "yolo": ["req-3"],
+        }[mode]
+    )
+    assert chat.approved == ["req-1", "req-2", "req-3"]
+    assert kinds_of(chat.slot) == ({"deny:permissions"} if mode == "trust" else frozenset())
 
 
 # ── Row 7: the turns no mode answers for ──

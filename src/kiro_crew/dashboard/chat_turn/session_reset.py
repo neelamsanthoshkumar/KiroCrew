@@ -654,11 +654,13 @@ async def _consume_pending_reset(
             slot._pending_subagent_failures.clear()
             if notices:
                 settle_drained_subagent_notices(state, slot, notices)
-            from kiro_crew.dashboard import stop_report_hold, terminal_run_output
+            from kiro_crew.dashboard import failed_job_turns, stop_report_hold, terminal_run_output
 
             # So are the sub-agent reports a Stop held for it.
             stop_report_hold.drop(state, slot)
             terminal_run_output.drop(state, slot)
+            # And a failed job turn's hidden turn still waiting to start in it.
+            failed_job_turns.drop(state, slot.key)
             # And what a fast desktop run did for the old conversation.
             slot._desktop_run = ()
             if slot._pending_discard_drops_plan:
